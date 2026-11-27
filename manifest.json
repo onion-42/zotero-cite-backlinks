@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "Cite Backlinks",
+  "version": "0.1.0",
+  "description": "Click a reference in the PDF reader to see and jump to every place it is cited.",
+  "homepage_url": "https://github.com/onion-42/zotero-cite-backlinks",
+  "applications": {
+    "zotero": {
+      "id": "cite-backlinks@onion42",
+      "update_url": "https://raw.githubusercontent.com/onion-42/zotero-cite-backlinks/main/update.json",
+      "strict_min_version": "10.0",
+      "strict_max_version": "10.99.99"
+    }
+  }
+}

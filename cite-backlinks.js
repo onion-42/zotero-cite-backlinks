@@ -1,0 +1,265 @@
+/* global Zotero, CiteBacklinks:writable, CiteBacklinksLib */
+
+const CLICK_TOLERANCE_PX = 4;
+const REFERENCE_HIT_PADDING_PT = 2;
+const POPUP_ID = "cite-backlinks-popup";
+const POPUP_OFFSET_PX = 12;
+const POPUP_WIDTH_PX = 260;
+const POPUP_MAX_HEIGHT_PX = 240;
+const POPUP_MARGIN_PX = 8;
+
+// The reader runs in a content-privileged frame. Its objects can be read from here, but its
+// functions cannot call ours, so data is copied into plain objects before any callback-based
+// array method touches it.
+function toPlain(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function charsToText(chars) {
+  let text = "";
+  for (let i = 0; i < chars.length; i++) {
+    text += chars[i].c + (chars[i].spaceAfter ? " " : "");
+  }
+  return text.trim();
+}
+
+CiteBacklinks = {
+  readers: new Map(), // ReaderInstance -> { view, cameFrom, detach, isAttaching }
+
+  init(pluginID) {
+    // Zotero has no "reader opened" event; the toolbar renders once per reader and on updates.
+    this.onToolbar = event => this.attach(event.reader);
+    Zotero.Reader.registerEventListener("renderToolbar", this.onToolbar, pluginID);
+    for (let reader of Zotero.Reader._readers) {
+      this.attach(reader);
+    }
+  },
+
+  destroy() {
+    Zotero.Reader.unregisterEventListener("renderToolbar", this.onToolbar);
+    for (let reader of this.readers.keys()) {
+      this.detach(reader);
+    }
+  },
+
+  detach(reader) {
+    let state = this.readers.get(reader);
+    this.readers.delete(reader);
+    try {
+      state?.detach?.();
+    }
+    catch (e) {
+      // The reader window is already gone; its listeners went with it.
+    }
+  },
+
+  async attach(reader) {
+    for (let known of this.readers.keys()) {
+      if (!Zotero.Reader._readers.includes(known)) {
+        this.detach(known);
+      }
+    }
+    let state = this.readers.get(reader);
+    if (!state) {
+      state = { view: null, cameFrom: null, detach: null, isAttaching: false, isPending: false };
+      this.readers.set(reader, state);
+    }
+    if (state.isAttaching) {
+      // The view may be recreated while an attach is in flight; check again afterwards.
+      state.isPending = true;
+      return;
+    }
+    state.isAttaching = true;
+    // True once the plugin was shut down or this reader was detached during an await.
+    let isStale = () => this.readers.get(reader) !== state;
+    try {
+      await reader._initPromise;
+      let view = reader._internalReader?._primaryView;
+      // Only the classic PDF view computes citation/reference overlays.
+      if (isStale() || !view?._processedPageOverlays || view === state.view) {
+        return;
+      }
+      await view.initializedPromise;
+      if (isStale()) {
+        return;
+      }
+      try {
+        state.detach?.();
+      }
+      catch (e) {
+        // Previous view was destroyed on reload.
+      }
+      state.view = view;
+      state.cameFrom = null;
+      state.detach = this.listen(reader, view, state);
+    }
+    catch (e) {
+      Zotero.logError(e);
+    }
+    finally {
+      state.isAttaching = false;
+    }
+    if (state.isPending && !isStale()) {
+      state.isPending = false;
+      await this.attach(reader);
+    }
+  },
+
+  listen(reader, view, state) {
+    let pdfWindow = Components.utils.unwaiveXrays(view._iframeWindow);
+    let readerWindow = reader._iframeWindow;
+    let down = null;
+
+    let onPointerDown = (event) => {
+      down = [event.clientX, event.clientY];
+      this.closePopup(reader);
+    };
+    let onPointerUp = (event) => {
+      let isClick = down && event.button === 0
+        && Math.abs(event.clientX - down[0]) <= CLICK_TOLERANCE_PX
+        && Math.abs(event.clientY - down[1]) <= CLICK_TOLERANCE_PX;
+      down = null;
+      if (!isClick) {
+        return;
+      }
+      try {
+        this.handleClick(reader, view, state, event);
+      }
+      catch (e) {
+        Zotero.logError(e);
+      }
+    };
+    let onOuterPointerDown = (event) => {
+      if (!event.target.closest?.("#" + POPUP_ID)) {
+        this.closePopup(reader);
+      }
+    };
+    let onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        this.closePopup(reader);
+      }
+    };
+    let onScroll = () => this.closePopup(reader);
+
+    pdfWindow.addEventListener("pointerdown", onPointerDown, true);
+    pdfWindow.addEventListener("pointerup", onPointerUp, true);
+    pdfWindow.addEventListener("keydown", onKeyDown, true);
+    pdfWindow.addEventListener("scroll", onScroll, true);
+    readerWindow.addEventListener("pointerdown", onOuterPointerDown, true);
+    readerWindow.addEventListener("keydown", onKeyDown, true);
+
+    return () => {
+      pdfWindow.removeEventListener("pointerdown", onPointerDown, true);
+      pdfWindow.removeEventListener("pointerup", onPointerUp, true);
+      pdfWindow.removeEventListener("keydown", onKeyDown, true);
+      pdfWindow.removeEventListener("scroll", onScroll, true);
+      readerWindow.removeEventListener("pointerdown", onOuterPointerDown, true);
+      readerWindow.removeEventListener("keydown", onKeyDown, true);
+      this.closePopup(reader);
+    };
+  },
+
+  copyOverlays(view, pageIndex) {
+    let raw = view._processedPageOverlays[pageIndex];
+    if (!raw) {
+      return [];
+    }
+    let overlays = [];
+    for (let i = 0; i < raw.length; i++) {
+      let { type, position } = raw[i];
+      if (type !== "citation" && type !== "reference") {
+        continue;
+      }
+      let citations = [];
+      let rawCitations = raw[i].citations || [];
+      for (let j = 0; j < rawCitations.length; j++) {
+        citations.push({
+          text: charsToText(rawCitations[j].word),
+          offset: rawCitations[j].offset,
+          position: toPlain(rawCitations[j].position),
+        });
+      }
+      overlays.push({ type, position: toPlain(position), citations });
+    }
+    return overlays;
+  },
+
+  handleClick(reader, view, state, event) {
+    let rawPosition = view.pointerEventToPosition(event);
+    if (!rawPosition) {
+      return;
+    }
+    let position = toPlain(rawPosition);
+    let overlays = this.copyOverlays(view, position.pageIndex);
+
+    let citation = CiteBacklinksLib.findOverlayAt(overlays, position, "citation");
+    if (citation) {
+      // Zotero itself jumps to the reference; remember where the reader left the text.
+      state.cameFrom = citation.position;
+      return;
+    }
+    // A DOI or URL inside the reference keeps Zotero's own behaviour.
+    if (view._getSelectableOverlay(rawPosition)) {
+      return;
+    }
+    let reference = CiteBacklinksLib.findOverlayAt(overlays, position, "reference", REFERENCE_HIT_PADDING_PT);
+    if (!reference?.citations.length) {
+      return;
+    }
+    let pageLabels = toPlain(view._pageLabels || []);
+    let rows = CiteBacklinksLib.buildRows(reference.citations, state.cameFrom, pageLabels);
+    this.showPopup(reader, view, event, rows);
+  },
+
+  // The popup lives in the outer reader document, not in the PDF frame: clicks on it must not
+  // reach Zotero's own pointer handlers, which would act on the page underneath.
+  showPopup(reader, view, event, rows) {
+    let win = reader._iframeWindow;
+    let doc = win.document;
+    let frame = view._iframe.getBoundingClientRect();
+    let left = Math.min(frame.left + event.clientX, win.innerWidth - POPUP_WIDTH_PX - POPUP_MARGIN_PX);
+    let top = Math.min(frame.top + event.clientY + POPUP_OFFSET_PX, win.innerHeight - POPUP_MAX_HEIGHT_PX - POPUP_MARGIN_PX);
+
+    let popup = doc.createElement("div");
+    popup.id = POPUP_ID;
+    popup.setAttribute("role", "menu");
+    popup.style.cssText = `position:fixed; left:${Math.max(POPUP_MARGIN_PX, left)}px; top:${Math.max(POPUP_MARGIN_PX, top)}px;`
+      + `width:${POPUP_WIDTH_PX}px; max-height:${POPUP_MAX_HEIGHT_PX}px; overflow:auto; box-sizing:border-box;`
+      + "z-index:2147483647; padding:6px; border:1px solid GrayText; border-radius:6px;"
+      + "background:Canvas; color:CanvasText; font:13px system-ui, sans-serif;"
+      + "box-shadow:0 2px 10px rgba(0,0,0,.3);";
+
+    let title = doc.createElement("div");
+    title.textContent = rows.length === 1 ? "Cited in 1 place" : `Cited in ${rows.length} places`;
+    title.style.cssText = "padding:2px 8px 6px; color:GrayText; font-size:11px;";
+    popup.append(title);
+
+    for (let row of rows) {
+      let item = doc.createElement("div");
+      item.setAttribute("role", "menuitem");
+      item.textContent = (row.isOrigin ? "↩ came from here · " : "") + `p. ${row.pageLabel} · ${row.text}`;
+      item.style.cssText = "padding:4px 8px; border-radius:4px; cursor:pointer; white-space:nowrap;"
+        + "overflow:hidden; text-overflow:ellipsis;" + (row.isOrigin ? "font-weight:600;" : "");
+      item.addEventListener("mouseenter", () => {
+        item.style.background = "Highlight";
+        item.style.color = "HighlightText";
+      });
+      item.addEventListener("mouseleave", () => {
+        item.style.background = "";
+        item.style.color = "";
+      });
+      item.addEventListener("click", () => {
+        this.closePopup(reader);
+        // navigate() scrolls, flashes the citation and records a history point, so the
+        // built-in Back (Alt+Left) returns to the reference list.
+        reader.navigate({ position: row.position }).catch(e => Zotero.logError(e));
+      });
+      popup.append(item);
+    }
+    doc.body.append(popup);
+  },
+
+  closePopup(reader) {
+    reader._iframeWindow?.document.getElementById(POPUP_ID)?.remove();
+  },
+};
