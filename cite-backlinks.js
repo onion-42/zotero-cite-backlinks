@@ -9,6 +9,7 @@ const POPUP_MAX_HEIGHT_PX = 240;
 const POPUP_MARGIN_PX = 8;
 const FALLBACK_POLL_MS = 250;
 const FALLBACK_WAIT_MS = 30000;
+const SHOW_TEXT = 4; // NodeFilter.SHOW_TEXT
 
 // The reader runs in a content-privileged frame. Its objects can be read from here, but its
 // functions cannot call ours, so data is copied into plain objects before any callback-based
@@ -44,6 +45,36 @@ function charsToText(chars) {
   return text.trim();
 }
 
+// Text of a reading-mode block without margin line numbers, which Zotero renders as <code>.
+function readingText(element) {
+  let text = "";
+  let walker = element.ownerDocument.createTreeWalker(element, SHOW_TEXT);
+  while (walker.nextNode()) {
+    if (!walker.currentNode.parentElement.closest("code")) {
+      text += walker.currentNode.nodeValue;
+    }
+  }
+  return text;
+}
+
+// Block text before and after a superscript, margin line numbers left out.
+function textAround(block, sup) {
+  let before = "";
+  let after = "";
+  let isAfter = false;
+  let walker = block.ownerDocument.createTreeWalker(block, SHOW_TEXT);
+  while (walker.nextNode()) {
+    let node = walker.currentNode;
+    if (sup.contains(node)) {
+      isAfter = true;
+    }
+    else if (!node.parentElement.closest("code")) {
+      isAfter ? (after += node.nodeValue) : (before += node.nodeValue);
+    }
+  }
+  return { before, after };
+}
+
 CiteBacklinks = {
   readers: new Map(), // ReaderInstance -> { view, cameFrom, detach, isAttaching }
 
@@ -66,11 +97,15 @@ CiteBacklinks = {
   detach(reader) {
     let state = this.readers.get(reader);
     this.readers.delete(reader);
-    try {
-      state?.detach?.();
-    }
-    catch (e) {
-      // The reader window is already gone; its listeners went with it.
+    // Separately, so one failure cannot leave the other listener behind. A window that is already
+    // gone took its listeners with it.
+    for (let unlisten of [state?.detach, state?.readingDetach]) {
+      try {
+        unlisten?.();
+      }
+      catch (e) {
+        Zotero.debug(`Cite Backlinks: listener already gone: ${e}`);
+      }
     }
   },
 
@@ -82,7 +117,10 @@ CiteBacklinks = {
     }
     let state = this.readers.get(reader);
     if (!state) {
-      state = { view: null, cameFrom: null, detach: null, isAttaching: false, isPending: false };
+      state = {
+        view: null, cameFrom: null, detach: null, isAttaching: false, isPending: false,
+        linkedViews: new WeakSet(), readingDetach: null,
+      };
       this.readers.set(reader, state);
     }
     if (state.isAttaching) {
@@ -95,6 +133,9 @@ CiteBacklinks = {
     let isStale = () => this.readers.get(reader) !== state;
     try {
       await reader._initPromise;
+      if (!isStale()) {
+        this.watchReading(reader, state);
+      }
       let view = reader._internalReader?._primaryView;
       // Only the classic PDF view computes citation/reference overlays.
       if (isStale() || !view?._processedPageOverlays || view === state.view) {
@@ -175,6 +216,84 @@ CiteBacklinks = {
     this.injectOverlays(reader, view, merged);
     Zotero.debug(`Cite Backlinks: fallback detector linked ${result.citationCount} citations `
       + `to ${result.referenceCount} references (Zotero: ${zoteroCitations})`);
+  },
+
+  // Reading mode is a separate view with its own HTML; every new one loads a new frame, and that
+  // load is caught on the reader document.
+  watchReading(reader, state) {
+    if (state.readingDetach) {
+      return;
+    }
+    let readerDoc = reader._iframeWindow.document;
+    let onLoad = () => this.linkReadingViews(reader, state);
+    readerDoc.addEventListener("load", onLoad, true);
+    state.readingDetach = () => readerDoc.removeEventListener("load", onLoad, true);
+    this.linkReadingViews(reader, state);
+  },
+
+  linkReadingViews(reader, state) {
+    let internal = reader._internalReader;
+    for (let view of [internal?._primarySDTView, internal?._secondarySDTView]) {
+      if (view && !state.linkedViews.has(view)) {
+        state.linkedViews.add(view);
+        this.linkWhenReady(view, () => this.readers.get(reader) !== state).catch(e => Zotero.logError(e));
+      }
+    }
+  },
+
+  async linkWhenReady(view, isStale) {
+    await view.initializedPromise;
+    if (!isStale()) {
+      this.linkReadingView(view);
+    }
+  },
+
+  // When Zotero missed the reference list, reading mode shows superscripts as plain <sup>. Each one
+  // that cites known entries is wrapped in the same kind of link Zotero renders itself
+  // (<a class="sdt-ref" href="#sdt-...">), so a click scrolls to the entry. Wrapping moves the <sup>
+  // without touching its text, so annotation positions and search are unaffected.
+  linkReadingView(view) {
+    let doc = Components.utils.unwaiveXrays(view._iframeDocument);
+    let blocks = [...doc.querySelectorAll("[data-ref-path]")].filter(el => !el.querySelector("[data-ref-path]"));
+    let texts = blocks.map(el => ({ id: el.id, text: readingText(el) }));
+    let found = CiteBacklinksDetector.readingEntries(texts);
+    if (!found) {
+      return;
+    }
+    let links = [];
+    for (let k = CiteBacklinksDetector.readingFrontMatterEnd(texts); k < found.firstBlock; k++) {
+      for (let sup of blocks[k].querySelectorAll("sup")) {
+        let numbers = this.citedNumbers(blocks[k], sup, found.entries);
+        if (numbers) {
+          links.push({ sup, id: found.entries.get(numbers[0]) });
+        }
+      }
+    }
+    let existing = doc.querySelectorAll("a.sdt-ref").length;
+    if (!CiteBacklinksDetector.shouldReplace(links.length, existing)) {
+      return;
+    }
+    for (let { sup, id } of links) {
+      let link = doc.createElement("a");
+      link.className = "sdt-ref";
+      link.setAttribute("href", "#" + id);
+      sup.before(link);
+      link.append(sup);
+    }
+    Zotero.debug(`Cite Backlinks: reading mode linked ${links.length} superscripts to `
+      + `${found.entries.size} references (Zotero: ${existing})`);
+  },
+
+  // Numbers a superscript cites, or null for links, exponents and author markers.
+  citedNumbers(block, sup, entries) {
+    let numbers = sup.closest("a") ? null : CiteBacklinksDetector.readingCitation(sup.textContent, entries);
+    if (!numbers) {
+      return null;
+    }
+    let { before, after } = textAround(block, sup);
+    let isOther = CiteBacklinksDetector.isReadingExponent(sup.textContent, before)
+      || CiteBacklinksDetector.isReadingAuthorMarker(before, after);
+    return isOther ? null : numbers;
   },
 
   injectOverlays(reader, view, pages) {

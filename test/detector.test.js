@@ -280,3 +280,71 @@ test("shouldReplace needs at least 5 citations and twice Zotero's count", () => 
   assert.equal(detector.shouldReplace(140, 4), true);
   assert.equal(detector.shouldReplace(200, 190), false);
 });
+
+// --- Reading mode ---------------------------------------------------------------------------
+
+const readingBlocks = (texts) => texts.map((text, i) => ({ id: `sdt-${i}`, text }));
+
+test("reading mode: the reference chain after figure captions wins the tie", () => {
+  let blocks = readingBlocks([
+    "Title", "Abstract", "Figure 1. Clonal maps", "Figure 2. Lineages", "References 1. Smith, A. Cell",
+    "2. Brown, B. Nature", "3. Green, C. Science", "4. White, D. Immunity", "5. Black, E. Blood",
+  ]);
+  let result = detector.readingEntries(blocks);
+  assert.equal(result.entries.get(1), "sdt-4");
+  assert.equal(result.entries.get(5), "sdt-8");
+  assert.equal(result.firstBlock, 4);
+});
+
+test("reading mode: a number the chain skipped points to the previous entry", () => {
+  let blocks = readingBlocks(["1. A, A. X", "2. B, B. X", "3. C, C. X", "missing four", "5. E, E. X", "6. F, F. X"]);
+  let result = detector.readingEntries(blocks);
+  assert.equal(result.entries.get(4), "sdt-2");
+  assert.equal(result.entries.size, 6);
+});
+
+test("reading mode: too short a chain gives no entries", () => {
+  assert.equal(detector.readingEntries(readingBlocks(["1. A, A. X", "2. B, B. X"])), null);
+});
+
+test("reading mode: superscripts cite only known numbers", () => {
+  let entries = new Map([[1, "a"], [2, "a"], [3, "b"], [4, "b"]]);
+  assert.deepEqual(detector.readingCitation("1,3–4", entries), [1, 3, 4]);
+  assert.equal(detector.readingCitation("5", entries), null);
+  assert.equal(detector.readingCitation("+", entries), null);
+  assert.equal(detector.readingCitation("ǂ1,2", entries), null);
+  assert.equal(detector.readingCitation("r", entries), null);
+});
+
+test("reading mode: front matter ends at the abstract", () => {
+  let blocks = readingBlocks(["Title", "Smith1,2", "Affiliations", "1 Department", "Abstract", "Text"]);
+  assert.equal(detector.readingFrontMatterEnd(blocks), 4);
+  assert.equal(detector.readingFrontMatterEnd(readingBlocks(["Title", "Text"])), 0);
+});
+
+test("reading mode: a chain spread over prose loses to the reference list", () => {
+  let filler = Array(8).fill("text");
+  let prose = ["Intro", "see Figure 1. We map", ...filler, "in Figure 2. Next", ...filler, "Figure 3. Then", ...filler];
+  let list = ["References", "1. de Vries, A. X", "2. B, B. X", "3. C, C. X", "4. D, D. X", "5. E, E. X",
+    "6. F, F. X", "7. G, G. X"];
+  let result = detector.readingEntries(readingBlocks(prose.concat(list)));
+  // Better no links than citations pointing into the prose.
+  assert.ok(!result || result.firstBlock >= prose.length);
+});
+
+test("reading mode: exponents are not citations", () => {
+  assert.equal(detector.isReadingExponent("6", "1×10"), true);
+  assert.equal(detector.isReadingExponent("−5", "P = 2×"), true);
+  assert.equal(detector.isReadingExponent("3", "as shown before"), false);
+  assert.equal(detector.isReadingExponent("70", "applying Seurat v5"), false);
+});
+
+test("reading mode: author markers are not citations", () => {
+  assert.equal(detector.isReadingAuthorMarker("Igor Adameyko", ", Peter Kharchenko"), true);
+  assert.equal(detector.isReadingAuthorMarker("Alek G Erickson", " & Ana Smith"), true);
+  assert.equal(detector.isReadingAuthorMarker("", " Department of Physiology"), true);
+  assert.equal(detector.isReadingAuthorMarker("the Human Cell Atlas", ", which covers"), false);
+  assert.equal(detector.isReadingAuthorMarker("regulatory programs", ". In tumors"), false);
+  assert.equal(detector.isReadingAuthorMarker("performed using the ParTIpy", " Python package"), false);
+  assert.equal(detector.isReadingAuthorMarker("Peter Kharchenko", ""), true);
+});

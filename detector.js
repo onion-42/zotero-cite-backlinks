@@ -20,6 +20,9 @@ var CiteBacklinksDetector = {
   MIN_GROUP_SHARE: 0.25,
   MIN_CITATIONS_TO_REPLACE: 5,
   FRONT_MATTER_PAGES: 2,
+  // Reading mode: neighbouring reference entries are at most 4 blocks apart on test papers (page
+  // breaks add header blocks); numbered sentences in prose are much further apart.
+  MAX_ENTRY_GAP_BLOCKS: 6,
   HEADING_RE: /^(references( and notes)?|bibliography|literature cited|works cited|reference list)\s*:?$/i,
   FRONT_MATTER_END_RE: /^(abstract|summary|introduction|main)\b/i,
   // Hyphen, en dash and the Unicode hyphen, non-breaking hyphen and minus that PDFs also use.
@@ -421,6 +424,87 @@ var CiteBacklinksDetector = {
         || !overlay.position.rects.some(rect => ourRects.some(ours => this.rectsIntersect(rect, ours)));
     });
     return [...kept, ...ourOverlays];
+  },
+
+  // --- Reading mode ---------------------------------------------------------------------------
+  // Reading mode renders its own HTML from Zotero's structured text, where a missed reference list
+  // leaves superscripts as plain <sup>. Input: the text blocks of that HTML in document order,
+  // [{ id, text }], with margin line numbers already left out of text.
+
+  // Entries of the longest 1, 2, 3 ... chain of "N. Capital" starts: { entries: Map(number -> id),
+  // firstBlock } or null. Figure captions ("Figure 1. Clonal ...") also start chains; on a tie the
+  // later chain wins, because the reference list comes after the captions.
+  readingEntries(blocks) {
+    let candidates = [];
+    blocks.forEach((block, position) => {
+      for (let match of block.text.matchAll(/(?:^|\s)(\d{1,3})\.\s+\p{Lu}/gu)) {
+        candidates.push({ number: Number(match[1]), position });
+      }
+    });
+    let best = [];
+    candidates.forEach((candidate, i) => {
+      let chain = candidate.number === 1 ? this.followChain(candidates, i) : [];
+      if (chain.length && chain.length >= best.length) {
+        best = chain;
+      }
+    });
+    if (best.length < this.MIN_REFERENCES) {
+      return null;
+    }
+    // A number the chain skipped still exists; its entry sits in or right after the previous one.
+    let entries = new Map();
+    let ids = new Map(best.map(({ number, position }) => [number, blocks[position].id]));
+    for (let number = 1; number <= best.at(-1).number; number++) {
+      entries.set(number, ids.get(number) ?? entries.get(number - 1));
+    }
+    return { entries, firstBlock: best[0].position };
+  },
+
+  // Greedy chain from candidates[from]; a single missing number is tolerated, as in entryChain.
+  followChain(candidates, from) {
+    let chain = [candidates[from]];
+    let expected = candidates[from].number + 1;
+    for (let i = from + 1; i < candidates.length; i++) {
+      let { number, position } = candidates[i];
+      if (position - chain.at(-1).position > this.MAX_ENTRY_GAP_BLOCKS) {
+        break;
+      }
+      if (number === expected || number === expected + 1) {
+        chain.push(candidates[i]);
+        expected = number + 1;
+      }
+    }
+    return chain;
+  },
+
+  // Index of the first block of the main text (Abstract, Introduction ...), or 0 when none is found.
+  readingFrontMatterEnd(blocks) {
+    let index = blocks.findIndex(block => this.FRONT_MATTER_END_RE.test(block.text.trim()));
+    return Math.max(index, 0);
+  },
+
+  // Reference numbers a superscript cites, or null unless it is only numbers that all exist.
+  readingCitation(text, entries) {
+    if (!/\d/.test(text) || [...text].some(c => !this.RUN_CHARS.includes(c) && c.trim())) {
+      return null;
+    }
+    let numbers = this.parseNumbers(text);
+    return numbers.length && numbers.every(n => entries.has(n)) ? numbers : null;
+  },
+
+  // A superscript right after "10" or a multiplication sign is an exponent (1×10⁶), and a citation
+  // never starts with a minus (10⁻⁵). Other digits are left alone: "Seurat v5⁷⁰" is a citation.
+  isReadingExponent(text, previous) {
+    return /(10|[×·])$/.test(previous) || this.RANGE_CHARS.includes(text.trim()[0]);
+  },
+
+  // Author and affiliation markers: a superscript that starts its block (affiliation lines), or one
+  // after a capitalised name that is followed by the next author ("Smith¹, Jones²", "Smith¹ & ...").
+  isReadingAuthorMarker(previous, next) {
+    if (!previous.trim()) {
+      return true;
+    }
+    return /\p{Lu}[\p{L}'’-]*$/u.test(previous) && /^\s*([,;]\s*\p{Lu}|&|and\s|$)/u.test(next);
   },
 
   shouldReplace(ourCitations, zoteroCitations) {
