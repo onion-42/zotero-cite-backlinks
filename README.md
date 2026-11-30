@@ -18,7 +18,7 @@ p. 9 · [11–13]
 
 ## Status
 
-Version 0.1.0, early. Written against the reader source of Zotero 10.0.8.
+Version 0.2.0, early. Written against the reader source of Zotero 10.0.8.
 The logic is unit-tested; testing inside Zotero on real papers is in progress, so expect rough edges.
 Please open an issue with the paper's DOI if a reference does not respond.
 
@@ -34,14 +34,38 @@ Requires Zotero 10.
 
 Zotero's reader already matches in-text citations to reference entries (that is what powers the
 citation preview popup), and it keeps the reverse map — reference → citations — in memory without
-showing it. The plugin reads that map and draws the list. It does not parse the PDF itself.
+showing it. The plugin reads that map and draws the list.
+
+### Fallback detector (0.2.0)
+
+Zotero often fails to find the reference list, and then links no citation at all, superscripts
+included. The most common cause is a manuscript with **line numbers in the margin** (bioRxiv,
+medRxiv, submitted versions): Zotero takes the line numbers for reference numbers. Several journal
+layouts fail as well.
+
+For numbered styles (`¹²`, `[12]`, `(12)`) the plugin then runs its own detector on the page text:
+
+1. drops margin line numbers (a long run of lines that start with consecutive numbers);
+2. finds the reference list under a `References` / `Bibliography` heading, entries numbered
+   `1.`, `[1]` or `1 Author`;
+3. finds citations: superscript numbers, `[n]` and `(n)`, keeping only the citation type that
+   reaches the most references (so equation numbers and enumerations are left out).
+
+When it links at least 5 citations and more than twice as many as Zotero, its result replaces
+Zotero's in the open reader. Zotero's own click on a citation (jump + preview) then works too.
+The detector never touches author–year styles and never edits the PDF.
+
+On 7 test papers Zotero linked 0–4 citations in 6 of them; the fallback linked 26–96 in each.
+A paper where Zotero already works (190 citations) is left alone.
 
 ## Limits
 
 - PDFs longer than 100 pages: Zotero does not compute the citation map, so nothing is shown.
 - Scanned PDFs without a text layer: no data.
-- Only references that Zotero matched to at least one in-text citation respond to a click.
-  Matching mistakes (most often with author–year styles) are Zotero's and show up here unchanged.
+- Only references matched to at least one in-text citation respond to a click.
+  Matching mistakes with author–year styles are Zotero's and show up here unchanged.
+- Fallback detector: numbered styles only. Superscript author markers on the first page and
+  affiliation lists are skipped by simple rules; an unusual layout can still let one through.
 - Classic PDF view only: no reader mode, no second pane of the split view, no EPUB or snapshots.
 - The plugin uses internal, undocumented parts of the Zotero reader. A Zotero update can rename
   them; the list then stops appearing, and the reader itself keeps working.
@@ -51,8 +75,12 @@ showing it. The plugin reads that map and draws the list. It does not parse the 
 No dependencies and no build tooling.
 
 ```bash
-node --test test/     # unit tests for lib.js
+node --test test/     # unit tests for lib.js and detector.js
 ./build.sh            # writes cite-backlinks.xpi
+
+# Compare Zotero's own detector with the fallback on a real PDF (uses the local Zotero install,
+# ZOTERO_DIR defaults to ~/.local/share/zotero; nothing from the PDF is written to the repo)
+node tools/zotero-detector.mjs paper.pdf
 ```
 
 | File | Purpose |
@@ -60,6 +88,8 @@ node --test test/     # unit tests for lib.js
 | `manifest.json` | plugin metadata |
 | `bootstrap.js` | startup / shutdown |
 | `lib.js` | pure logic: hit-testing, ordering of the rows |
+| `detector.js` | pure logic: fallback detector for numbered citations |
+| `tools/zotero-detector.mjs` | dev tool: runs both detectors on a PDF |
 | `cite-backlinks.js` | hooks into the reader, draws the popup |
 
 ## License

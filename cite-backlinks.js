@@ -1,4 +1,4 @@
-/* global Zotero, CiteBacklinks:writable, CiteBacklinksLib */
+/* global Zotero, CiteBacklinks:writable, CiteBacklinksLib, CiteBacklinksDetector */
 
 const CLICK_TOLERANCE_PX = 4;
 const REFERENCE_HIT_PADDING_PT = 2;
@@ -7,12 +7,33 @@ const POPUP_OFFSET_PX = 12;
 const POPUP_WIDTH_PX = 260;
 const POPUP_MAX_HEIGHT_PX = 240;
 const POPUP_MARGIN_PX = 8;
+const FALLBACK_POLL_MS = 250;
+const FALLBACK_WAIT_MS = 30000;
 
 // The reader runs in a content-privileged frame. Its objects can be read from here, but its
 // functions cannot call ours, so data is copied into plain objects before any callback-based
 // array method touches it.
 function toPlain(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+async function waitFor(condition, timeoutMs) {
+  let start = Date.now();
+  while (!condition()) {
+    if (Date.now() - start > timeoutMs) {
+      return false;
+    }
+    await Zotero.Promise.delay(FALLBACK_POLL_MS);
+  }
+  return true;
+}
+
+function countCitations(pages) {
+  let count = 0;
+  for (let key of Object.keys(pages)) {
+    count += (pages[key].overlays ?? []).filter(overlay => overlay.type === "citation").length;
+  }
+  return count;
 }
 
 function charsToText(chars) {
@@ -92,6 +113,8 @@ CiteBacklinks = {
       state.view = view;
       state.cameFrom = null;
       state.detach = this.listen(reader, view, state);
+      this.applyFallback(reader, view, () => isStale() || state.view !== view)
+        .catch(e => Zotero.logError(e));
     }
     catch (e) {
       Zotero.logError(e);
@@ -103,6 +126,67 @@ CiteBacklinks = {
       state.isPending = false;
       await this.attach(reader);
     }
+  },
+
+  // Zotero misses many reference lists (manuscripts with margin line numbers, several journal
+  // layouts) and then links no citation at all. When the fallback detector finds clearly more,
+  // its citations and references replace Zotero's in the reader, so Zotero's own click on a
+  // citation and the "Cited in" list both work.
+  async applyFallback(reader, view, isStale) {
+    // The view is reached through waived wrappers, so pdf.js globals of its frame are visible;
+    // arguments passed into the frame must be cloned into it.
+    let pdfWindow = Components.utils.unwaiveXrays(view._iframeWindow);
+    let pdfDocument = view._iframeWindow.PDFViewerApplication.pdfDocument;
+    // Asking the worker again gives Zotero's own result without racing the reader for it.
+    let processed = toPlain(await pdfDocument.getProcessedData());
+    let pageCount = Math.min(pdfDocument.numPages, CiteBacklinksDetector.MAX_PAGES);
+    let pageData = [];
+    for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+      if (isStale()) {
+        return;
+      }
+      let request = Components.utils.cloneInto({ pageIndex }, pdfWindow);
+      pageData.push(toPlain(await pdfDocument.getPageData(request)));
+    }
+    if (isStale()) {
+      return;
+    }
+    let result = CiteBacklinksDetector.detectCitations(pageData.map(page => page.chars));
+    let zoteroCitations = countCitations(processed.pages);
+    if (isStale() || !CiteBacklinksDetector.shouldReplace(result.citationCount, zoteroCitations)) {
+      return;
+    }
+    // The reader stores its own copy when its request returns; ours has to land after it.
+    // The reader fills every page in one synchronous loop, so one key means all of them.
+    let hasArrived = () => isStale() || Object.keys(view._processedPageOverlays).length > 0;
+    if (Object.keys(processed.pages).length && !await waitFor(hasArrived, FALLBACK_WAIT_MS)) {
+      Zotero.debug("Cite Backlinks: the reader's own citation data did not arrive; fallback skipped");
+      return;
+    }
+    if (isStale()) {
+      return;
+    }
+    let ours = CiteBacklinksDetector.overlaysByPage(result.overlays);
+    let merged = {};
+    for (let key of new Set([...Object.keys(ours), ...Object.keys(processed.pages)])) {
+      let base = processed.pages[key]?.overlays ?? pageData[key]?.overlays ?? [];
+      merged[key] = CiteBacklinksDetector.mergePageOverlays(base, ours[key] || []);
+    }
+    this.injectOverlays(reader, view, merged);
+    Zotero.debug(`Cite Backlinks: fallback detector linked ${result.citationCount} citations `
+      + `to ${result.referenceCount} references (Zotero: ${zoteroCitations})`);
+  },
+
+  injectOverlays(reader, view, pages) {
+    let raw = Components.utils.waiveXrays(view);
+    let cloned = Components.utils.waiveXrays(Components.utils.cloneInto(pages, reader._iframeWindow));
+    for (let key of Object.keys(pages)) {
+      raw._processedPageOverlays[key] = cloned[key];
+      if (raw._pdfPages[key]) {
+        raw._pdfPages[key] = raw._mergeProcessedPageData(Number(key), raw._pdfPages[key]);
+      }
+    }
+    raw._render();
   },
 
   listen(reader, view, state) {
