@@ -134,6 +134,7 @@ node tools/zotero-detector.mjs paper.pdf
 | `detector.js` | pure logic: fallback detector for numbered citations |
 | `figures.js` | pure logic: figure captions and mentions |
 | `tools/zotero-detector.mjs` | dev tool: runs both detectors on a PDF |
+| `tools/diagnose-run-javascript.js` | paste into Zotero's Run JavaScript: version, link counts, recent plugin errors |
 | `cite-backlinks.js` | hooks into the reader, draws the popup |
 
 ## License
