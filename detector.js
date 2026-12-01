@@ -492,6 +492,23 @@ var CiteBacklinksDetector = {
     return numbers.length && numbers.every(n => entries.has(n)) ? numbers : null;
   },
 
+  // Entry number at a character offset of a block's text. Zotero may put several entries into one
+  // block, so the click position decides; numbers are the entries this block holds.
+  readingEntryAt(text, offset, numbers) {
+    let found = numbers[0];
+    for (let match of text.matchAll(/(?:^|\s)(\d{1,3})\.\s+\p{Lu}/gu)) {
+      let number = Number(match[1]);
+      let start = match.index + match[0].indexOf(match[1]);
+      if (start > offset) {
+        break;
+      }
+      if (numbers.includes(number)) {
+        found = number;
+      }
+    }
+    return found;
+  },
+
   // A superscript right after "10" or a multiplication sign is an exponent (1×10⁶), and a citation
   // never starts with a minus (10⁻⁵). Other digits are left alone: "Seurat v5⁷⁰" is a citation.
   isReadingExponent(text, previous) {

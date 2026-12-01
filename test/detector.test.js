@@ -348,3 +348,22 @@ test("reading mode: author markers are not citations", () => {
   assert.equal(detector.isReadingAuthorMarker("performed using the ParTIpy", " Python package"), false);
   assert.equal(detector.isReadingAuthorMarker("Peter Kharchenko", ""), true);
 });
+
+test("readingEntryAt picks the entry whose number starts before the click", () => {
+  const text = "1. Smith A. Nature. 2. Jones B. Cell. 3. Lee C. Science.";
+
+  assert.equal(detector.readingEntryAt(text, text.indexOf("Jones"), [1, 2, 3]), 2);
+  assert.equal(detector.readingEntryAt(text, text.indexOf("2."), [1, 2, 3]), 2);
+  assert.equal(detector.readingEntryAt(text, 0, [1, 2, 3]), 1);
+  assert.equal(detector.readingEntryAt(text, text.length, [1, 2, 3]), 3);
+});
+
+test("readingEntryAt ignores numbered starts that are not entries of this block", () => {
+  const text = "4. Smith A. as in Fig. 2. Results hold. 5. Jones B. Cell.";
+
+  assert.equal(detector.readingEntryAt(text, text.indexOf("Results"), [4, 5]), 4);
+});
+
+test("readingEntryAt falls back to the block's first entry when no start is found", () => {
+  assert.equal(detector.readingEntryAt("continued from the previous block", 3, [7]), 7);
+});

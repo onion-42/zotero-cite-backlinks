@@ -10,6 +10,9 @@ const POPUP_MARGIN_PX = 8;
 const FALLBACK_POLL_MS = 250;
 const FALLBACK_WAIT_MS = 30000;
 const SHOW_TEXT = 4; // NodeFilter.SHOW_TEXT
+const SNIPPET_CHARS = 40;
+const FLASH_MS = 1500;
+const ORIGIN_MARK = "↩ came from here · ";
 
 // The reader runs in a content-privileged frame. Its objects can be read from here, but its
 // functions cannot call ours, so data is copied into plain objects before any callback-based
@@ -75,6 +78,15 @@ function textAround(block, sup) {
   return { before, after };
 }
 
+// Offset of a caret in readingText(block). A range handles carets between elements and inside
+// margin line numbers alike.
+function textOffset(block, node, offset) {
+  let range = block.ownerDocument.createRange();
+  range.setStart(block, 0);
+  range.setEnd(node, offset);
+  return readingText(range.cloneContents()).length;
+}
+
 CiteBacklinks = {
   readers: new Map(), // ReaderInstance -> { view, cameFrom, detach, isAttaching }
 
@@ -99,7 +111,7 @@ CiteBacklinks = {
     this.readers.delete(reader);
     // Separately, so one failure cannot leave the other listener behind. A window that is already
     // gone took its listeners with it.
-    for (let unlisten of [state?.detach, state?.readingDetach]) {
+    for (let unlisten of [state?.detach, state?.readingDetach, ...(state?.readingUnlisten.values() ?? [])]) {
       try {
         unlisten?.();
       }
@@ -119,7 +131,8 @@ CiteBacklinks = {
     if (!state) {
       state = {
         view: null, cameFrom: null, detach: null, isAttaching: false, isPending: false,
-        linkedViews: new WeakSet(), readingDetach: null,
+        linkedViews: new WeakSet(), readingDetach: null, readingUnlisten: new Map(), readingCameFrom: null, // reading view -> unlisten
+        readingEntries: new WeakMap(), // reading view -> Map(entry number -> block id), when we linked
       };
       this.readers.set(reader, state);
     }
@@ -236,15 +249,119 @@ CiteBacklinks = {
     for (let view of [internal?._primarySDTView, internal?._secondarySDTView]) {
       if (view && !state.linkedViews.has(view)) {
         state.linkedViews.add(view);
-        this.linkWhenReady(view, () => this.readers.get(reader) !== state).catch(e => Zotero.logError(e));
+        this.linkWhenReady(reader, view, state).catch(e => Zotero.logError(e));
       }
     }
   },
 
-  async linkWhenReady(view, isStale) {
+  async linkWhenReady(reader, view, state) {
     await view.initializedPromise;
-    if (!isStale()) {
-      this.linkReadingView(view);
+    if (this.readers.get(reader) !== state) {
+      return;
+    }
+    this.forgetClosedViews(state);
+    state.readingUnlisten.set(view, this.listenReading(reader, view, state));
+    state.readingCameFrom = null;
+    let entries = this.linkReadingView(view);
+    if (entries) {
+      state.readingEntries.set(view, entries);
+    }
+  },
+
+  // Reading mode is rebuilt on every switch; closed views must not stay referenced.
+  forgetClosedViews(state) {
+    for (let [view, unlisten] of [...state.readingUnlisten]) {
+      if (Components.utils.isDeadWrapper(view._iframeWindow) || !view._iframeWindow?.document) {
+        state.readingUnlisten.delete(view);
+        try {
+          unlisten();
+        }
+        catch (e) {
+          Zotero.debug(`Cite Backlinks: listener already gone: ${e}`);
+        }
+      }
+    }
+  },
+
+  // Reading mode gets the same "Cited in" list as the PDF view, for Zotero's own links and ours.
+  listenReading(reader, view, state) {
+    let win = Components.utils.unwaiveXrays(view._iframeWindow);
+    return this.listenFrame(reader, win, event => this.handleReadingClick(reader, view, state, event));
+  },
+
+  handleReadingClick(reader, view, state, event) {
+    let doc = Components.utils.unwaiveXrays(view._iframeDocument);
+    let link = event.target.closest?.("a");
+    if (link) {
+      // Zotero itself scrolls to the entry; remember where the reader left the text.
+      // Other links (DOI, URL) keep Zotero's own behaviour.
+      if (link.classList.contains("sdt-ref")) {
+        state.readingCameFrom = link;
+      }
+      return;
+    }
+    if (!doc.defaultView.getSelection().isCollapsed) {
+      return;
+    }
+    let entries = state.readingEntries.get(view);
+    let links = entries ? this.linksToEntry(doc, event, entries) : this.linksToBlock(doc, event.target);
+    if (!links.length) {
+      return;
+    }
+    let citations = links.map(a => ({
+      before: textAround(a.closest("[data-ref-path]") ?? doc.body, a).before,
+      text: readingText(a),
+    }));
+    let rows = CiteBacklinksLib.readingRows(citations, links.indexOf(state.readingCameFrom), SNIPPET_CHARS);
+    this.showPopup(reader, view, event, rows.map(row => ({
+      label: row.label,
+      isOrigin: row.isOrigin,
+      pick: () => this.goToReadingCitation(reader, view, links[row.index]),
+    })));
+  },
+
+  // Our links: every link citing the entry under the click. A link to "3,4" points to entry 3's
+  // block, yet it also cites entry 4, which may sit in another block.
+  linksToEntry(doc, event, entries) {
+    let block = event.target.closest("[data-ref-path]");
+    let numbers = [...entries].filter(([, id]) => id === block?.id).map(([number]) => number);
+    if (!numbers.length) {
+      return [];
+    }
+    let caret = doc.caretPositionFromPoint(event.clientX, event.clientY);
+    let offset = caret ? textOffset(block, caret.offsetNode, caret.offset) : 0;
+    let number = CiteBacklinksDetector.readingEntryAt(readingText(block), offset, numbers);
+    return [...doc.querySelectorAll("a.sdt-ref")]
+      .filter(a => CiteBacklinksDetector.parseNumbers(readingText(a)).includes(number));
+  },
+
+  // Zotero's own links: every link to the nearest element around the click that a link points to.
+  linksToBlock(doc, target) {
+    let links = [...doc.querySelectorAll("a.sdt-ref")];
+    let targets = new Set(links.map(a => a.getAttribute("href")));
+    for (let el = target; el; el = el.parentElement) {
+      if (el.id && targets.has("#" + el.id)) {
+        return links.filter(a => a.getAttribute("href") === "#" + el.id);
+      }
+    }
+    return [];
+  },
+
+  // The view's own navigate() records a history point, so the built-in Back returns to the
+  // reference list. Its location object must be created in the reader's frame.
+  goToReadingCitation(reader, view, link) {
+    let win = link.ownerDocument.defaultView;
+    let top = Math.max(0, win.scrollY + link.getBoundingClientRect().top - win.innerHeight / 2);
+    view.navigate(Components.utils.cloneInto({ scrollCoords: [win.scrollX, top] }, reader._iframeWindow));
+    this.flash(link).catch(e => Zotero.logError(e));
+  },
+
+  // An outline only: the link's text is not touched.
+  async flash(link) {
+    link.style.outline = "2px solid Highlight";
+    await Zotero.Promise.delay(FLASH_MS);
+    if (!Components.utils.isDeadWrapper(link)) {
+      link.style.outline = "";
     }
   },
 
@@ -252,13 +369,14 @@ CiteBacklinks = {
   // that cites known entries is wrapped in the same kind of link Zotero renders itself
   // (<a class="sdt-ref" href="#sdt-...">), so a click scrolls to the entry. Wrapping moves the <sup>
   // without touching its text, so annotation positions and search are unaffected.
+  // Returns the entries it linked to, or null when it left the view as it was.
   linkReadingView(view) {
     let doc = Components.utils.unwaiveXrays(view._iframeDocument);
     let blocks = [...doc.querySelectorAll("[data-ref-path]")].filter(el => !el.querySelector("[data-ref-path]"));
     let texts = blocks.map(el => ({ id: el.id, text: readingText(el) }));
     let found = CiteBacklinksDetector.readingEntries(texts);
     if (!found) {
-      return;
+      return null;
     }
     let links = [];
     for (let k = CiteBacklinksDetector.readingFrontMatterEnd(texts); k < found.firstBlock; k++) {
@@ -271,7 +389,7 @@ CiteBacklinks = {
     }
     let existing = doc.querySelectorAll("a.sdt-ref").length;
     if (!CiteBacklinksDetector.shouldReplace(links.length, existing)) {
-      return;
+      return null;
     }
     for (let { sup, id } of links) {
       let link = doc.createElement("a");
@@ -282,6 +400,7 @@ CiteBacklinks = {
     }
     Zotero.debug(`Cite Backlinks: reading mode linked ${links.length} superscripts to `
       + `${found.entries.size} references (Zotero: ${existing})`);
+    return found.entries;
   },
 
   // Numbers a superscript cites, or null for links, exponents and author markers.
@@ -308,11 +427,10 @@ CiteBacklinks = {
     raw._render();
   },
 
-  listen(reader, view, state) {
-    let pdfWindow = Components.utils.unwaiveXrays(view._iframeWindow);
-    let readerWindow = reader._iframeWindow;
+  // Listeners on a view's frame: a click without a drag goes to onClick; pressing anywhere,
+  // Escape or a scroll closes the popup.
+  listenFrame(reader, win, onClick) {
     let down = null;
-
     let onPointerDown = (event) => {
       down = [event.clientX, event.clientY];
       this.closePopup(reader);
@@ -326,12 +444,34 @@ CiteBacklinks = {
         return;
       }
       try {
-        this.handleClick(reader, view, state, event);
+        onClick(event);
       }
       catch (e) {
         Zotero.logError(e);
       }
     };
+    let onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        this.closePopup(reader);
+      }
+    };
+    let onScroll = () => this.closePopup(reader);
+    let listeners = [["pointerdown", onPointerDown], ["pointerup", onPointerUp], ["keydown", onKeyDown], ["scroll", onScroll]];
+    for (let [type, listener] of listeners) {
+      win.addEventListener(type, listener, true);
+    }
+    return () => {
+      for (let [type, listener] of listeners) {
+        win.removeEventListener(type, listener, true);
+      }
+      this.closePopup(reader);
+    };
+  },
+
+  listen(reader, view, state) {
+    let pdfWindow = Components.utils.unwaiveXrays(view._iframeWindow);
+    let readerWindow = reader._iframeWindow;
+    let unlistenFrame = this.listenFrame(reader, pdfWindow, event => this.handleClick(reader, view, state, event));
     let onOuterPointerDown = (event) => {
       if (!event.target.closest?.("#" + POPUP_ID)) {
         this.closePopup(reader);
@@ -342,23 +482,13 @@ CiteBacklinks = {
         this.closePopup(reader);
       }
     };
-    let onScroll = () => this.closePopup(reader);
-
-    pdfWindow.addEventListener("pointerdown", onPointerDown, true);
-    pdfWindow.addEventListener("pointerup", onPointerUp, true);
-    pdfWindow.addEventListener("keydown", onKeyDown, true);
-    pdfWindow.addEventListener("scroll", onScroll, true);
     readerWindow.addEventListener("pointerdown", onOuterPointerDown, true);
     readerWindow.addEventListener("keydown", onKeyDown, true);
 
     return () => {
-      pdfWindow.removeEventListener("pointerdown", onPointerDown, true);
-      pdfWindow.removeEventListener("pointerup", onPointerUp, true);
-      pdfWindow.removeEventListener("keydown", onKeyDown, true);
-      pdfWindow.removeEventListener("scroll", onScroll, true);
+      unlistenFrame();
       readerWindow.removeEventListener("pointerdown", onOuterPointerDown, true);
       readerWindow.removeEventListener("keydown", onKeyDown, true);
-      this.closePopup(reader);
     };
   },
 
@@ -411,11 +541,18 @@ CiteBacklinks = {
     }
     let pageLabels = toPlain(view._pageLabels || []);
     let rows = CiteBacklinksLib.buildRows(reference.citations, state.cameFrom, pageLabels);
-    this.showPopup(reader, view, event, rows);
+    this.showPopup(reader, view, event, rows.map(row => ({
+      label: `p. ${row.pageLabel} · ${row.text}`,
+      isOrigin: row.isOrigin,
+      // navigate() scrolls, flashes the citation and records a history point, so the
+      // built-in Back (Alt+Left) returns to the reference list.
+      pick: () => reader.navigate({ position: row.position }).catch(e => Zotero.logError(e)),
+    })));
   },
 
-  // The popup lives in the outer reader document, not in the PDF frame: clicks on it must not
+  // The popup lives in the outer reader document, not in the view's frame: clicks on it must not
   // reach Zotero's own pointer handlers, which would act on the page underneath.
+  // rows: [{ label, isOrigin, pick }]
   showPopup(reader, view, event, rows) {
     let win = reader._iframeWindow;
     let doc = win.document;
@@ -440,7 +577,7 @@ CiteBacklinks = {
     for (let row of rows) {
       let item = doc.createElement("div");
       item.setAttribute("role", "menuitem");
-      item.textContent = (row.isOrigin ? "↩ came from here · " : "") + `p. ${row.pageLabel} · ${row.text}`;
+      item.textContent = (row.isOrigin ? ORIGIN_MARK : "") + row.label;
       item.style.cssText = "padding:4px 8px; border-radius:4px; cursor:pointer; white-space:nowrap;"
         + "overflow:hidden; text-overflow:ellipsis;" + (row.isOrigin ? "font-weight:600;" : "");
       item.addEventListener("mouseenter", () => {
@@ -453,9 +590,12 @@ CiteBacklinks = {
       });
       item.addEventListener("click", () => {
         this.closePopup(reader);
-        // navigate() scrolls, flashes the citation and records a history point, so the
-        // built-in Back (Alt+Left) returns to the reference list.
-        reader.navigate({ position: row.position }).catch(e => Zotero.logError(e));
+        try {
+          row.pick();
+        }
+        catch (e) {
+          Zotero.logError(e);
+        }
       });
       popup.append(item);
     }

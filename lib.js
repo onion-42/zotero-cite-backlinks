@@ -32,6 +32,31 @@ var CiteBacklinksLib = {
       .sort((a, b) => a.offset - b.offset);
     return [...rows.filter(row => row.isOrigin), ...rows.filter(row => !row.isOrigin)];
   },
+
+  // Row label for reading mode, which has no page numbers: the last words before a citation and
+  // its number, e.g. "…somatic mutations in tumours [12]".
+  contextSnippet(before, citationText, maxChars) {
+    let words = before.replace(/\s+/g, " ").trim();
+    if (words.length > maxChars) {
+      let tail = words.slice(-maxChars);
+      let space = tail.indexOf(" ");
+      words = "…" + (space >= 0 ? tail.slice(space + 1) : tail);
+    }
+    let number = citationText.trim();
+    let label = /^[[(]/.test(number) ? number : `[${number}]`;
+    return words ? `${words} ${label}` : label;
+  },
+
+  // citations: [{ before, text }] in document order; originIndex is -1 when the reader did not
+  // arrive from one of them.
+  readingRows(citations, originIndex, maxChars) {
+    let rows = citations.map((citation, index) => ({
+      index,
+      label: this.contextSnippet(citation.before, citation.text, maxChars),
+      isOrigin: index === originIndex,
+    }));
+    return [...rows.filter(row => row.isOrigin), ...rows.filter(row => !row.isOrigin)];
+  },
 };
 
 if (typeof module !== "undefined") {

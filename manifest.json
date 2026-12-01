@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Cite Backlinks",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Click a reference in the PDF reader to see and jump to every place it is cited.",
   "homepage_url": "https://github.com/onion-42/zotero-cite-backlinks",
   "applications": {

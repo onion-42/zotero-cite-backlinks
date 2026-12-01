@@ -18,7 +18,7 @@ p. 9 · [11–13]
 
 ## Status
 
-Version 0.3.0, early. Written against the reader source of Zotero 10.0.8.
+Version 0.4.0, early. Written against the reader source of Zotero 10.0.8.
 The logic is unit-tested; testing inside Zotero on real papers is in progress, so expect rough edges.
 Please open an issue with the paper's DOI if a reference does not respond.
 
@@ -67,6 +67,15 @@ same kind of link Zotero renders itself, so a click scrolls to the entry. Only t
 the superscript change, never its text, so highlights, notes and search are unaffected.
 The same rule applies: at least 5 links and more than twice as many as Zotero's own.
 
+### "Cited in" in reading mode (0.4.0)
+
+A click on a reference entry in reading mode opens the same list. Reading mode has no page numbers,
+so each row shows the last words before the citation: `↩ came from here · …stress [3,4]`.
+Zotero often puts several entries into one paragraph there; the click position decides which entry
+is meant, and the list holds every superscript that cites its number. Picking a row scrolls to the
+citation, outlines it for a moment and records a history point, so Back returns to the list.
+For papers where Zotero linked the citations itself, the list holds every link to the clicked block.
+
 ## Limits
 
 - PDFs longer than 100 pages: Zotero does not compute the citation map, so nothing is shown.
@@ -75,10 +84,9 @@ The same rule applies: at least 5 links and more than twice as many as Zotero's 
   Matching mistakes with author–year styles are Zotero's and show up here unchanged.
 - Fallback detector: numbered styles only. Superscript author markers on the first page and
   affiliation lists are skipped by simple rules; an unusual layout can still let one through.
-- The "Cited in" list works in the classic PDF view only. Reading mode gets superscript links
-  (click → entry), not the list; `[n]` and `(n)` stay unlinked there.
-- When several entries share one block of reading mode, a click scrolls to that block, not to the
-  exact entry.
+- Reading mode: `[n]` and `(n)` stay unlinked.
+- When several entries share one block of reading mode, a click on a superscript scrolls to that
+  block, not to the exact entry.
 - The plugin uses internal, undocumented parts of the Zotero reader. A Zotero update can rename
   them; the list then stops appearing, and the reader itself keeps working.
 

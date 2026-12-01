@@ -88,3 +88,30 @@ test("buildRows does not mutate its input", () => {
 
   assert.equal(JSON.stringify(citations), snapshot);
 });
+
+test("contextSnippet keeps the last words before a superscript and brackets its number", () => {
+  const before = "Clonal structure was previously inferred from somatic mutations in tumours";
+
+  assert.equal(lib.contextSnippet(before, "12", 30), "…somatic mutations in tumours [12]");
+});
+
+test("contextSnippet keeps short text whole and does not double brackets", () => {
+  assert.equal(lib.contextSnippet("  as shown  ", "[3–5]", 30), "as shown [3–5]");
+  assert.equal(lib.contextSnippet("", "(7)", 30), "(7)");
+});
+
+test("readingRows puts the citation the reader came from first and keeps the rest in order", () => {
+  const citations = [{ before: "first", text: "1" }, { before: "second", text: "1" }, { before: "third", text: "1" }];
+
+  const rows = lib.readingRows(citations, 1, 30);
+
+  assert.deepEqual(rows.map(row => [row.index, row.isOrigin]), [[1, true], [0, false], [2, false]]);
+  assert.equal(rows[0].label, "second [1]");
+});
+
+test("readingRows without an origin keeps document order", () => {
+  const rows = lib.readingRows([{ before: "a", text: "2" }, { before: "b", text: "2" }], -1, 30);
+
+  assert.deepEqual(rows.map(row => row.index), [0, 1]);
+  assert.equal(rows.some(row => row.isOrigin), false);
+});
