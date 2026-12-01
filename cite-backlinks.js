@@ -118,9 +118,14 @@ function rangeAt(block, start, end) {
   return null;
 }
 
-// Leaf text blocks of a reading view in document order.
+// Zotero merges a paragraph split across pages or columns into one element and keeps each later
+// part in a nested span[data-ref-path]. A block is therefore an element with a ref path that is not
+// such a part span; its id is the target of links.
+const BLOCK_SELECTOR = "[data-ref-path]:not(span)";
+
+// Innermost text blocks of a reading view in document order.
 function readingBlocks(doc) {
-  return [...doc.querySelectorAll("[data-ref-path]")].filter(el => !el.querySelector("[data-ref-path]"));
+  return [...doc.querySelectorAll(BLOCK_SELECTOR)].filter(el => !el.querySelector(BLOCK_SELECTOR));
 }
 
 CiteBacklinks = {
@@ -360,7 +365,7 @@ CiteBacklinks = {
       return;
     }
     let citations = links.map(a => ({
-      before: textAround(a.closest("[data-ref-path]") ?? doc.body, a).before,
+      before: textAround(a.closest(BLOCK_SELECTOR) ?? doc.body, a).before,
       text: readingText(a),
     }));
     let rows = CiteBacklinksLib.readingRows(citations, links.indexOf(state.readingCameFrom), SNIPPET_CHARS);
@@ -373,11 +378,13 @@ CiteBacklinks = {
 
   // Links to a caption or the supplementary heading, when the click is on its label; else null.
   linksToFigure(doc, event, found) {
-    let block = event.target.closest("[data-ref-path]");
-    let label = found?.byId.get(block?.id);
-    if (!label) {
+    // The caption may be a part span inside a merged paragraph, or the block itself.
+    let block = [event.target.closest("[data-ref-path]"), event.target.closest(BLOCK_SELECTOR)]
+      .find(el => found?.byId.has(el?.id));
+    if (!block) {
       return null;
     }
+    let label = found.byId.get(block.id);
     let caret = doc.caretPositionFromPoint(event.clientX, event.clientY);
     let offset = caret ? textOffset(block, caret.offsetNode, caret.offset) : -1;
     if (offset < label.start || offset > label.end) {
@@ -389,7 +396,7 @@ CiteBacklinks = {
   // Our links: every link citing the entry under the click. A link to "3,4" points to entry 3's
   // block, yet it also cites entry 4, which may sit in another block.
   linksToEntry(doc, event, entries) {
-    let block = event.target.closest("[data-ref-path]");
+    let block = event.target.closest(BLOCK_SELECTOR);
     let numbers = [...entries].filter(([, id]) => id === block?.id).map(([number]) => number);
     if (!numbers.length) {
       return [];
@@ -476,7 +483,17 @@ CiteBacklinks = {
     let doc = Components.utils.unwaiveXrays(view._iframeDocument);
     let blocks = readingBlocks(doc);
     let texts = blocks.map(el => ({ id: el.id, text: readingText(el) }));
-    let found = CiteBacklinksFigures.readingFigures(texts);
+    // A caption can also be a later part of a merged paragraph, so part spans are searched too.
+    let blockSet = new Set(blocks);
+    let units = [...doc.querySelectorAll("[data-ref-path]")].filter(el => blockSet.has(el) || el.localName === "span");
+    let found = CiteBacklinksFigures.readingFigures(units.map(el => ({ id: el.id, text: readingText(el) })));
+    // Labels first: a mention inside a label is the caption itself and is not linked.
+    for (let id of found.captions.values()) {
+      let { start, end } = found.byId.get(id);
+      let label = doc.createElement("span");
+      label.className = FIGURE_LABEL_CLASS;
+      this.wrapText(doc.getElementById(id), start, end, label, true);
+    }
     let count = 0;
     blocks.forEach((block, k) => {
       let from = CiteBacklinksFigures.figureCaption(texts[k].text)?.end ?? 0;
@@ -487,12 +504,6 @@ CiteBacklinks = {
         }
       }
     });
-    for (let id of found.captions.values()) {
-      let { start, end } = found.byId.get(id);
-      let label = doc.createElement("span");
-      label.className = FIGURE_LABEL_CLASS;
-      this.wrapText(doc.getElementById(id), start, end, label, true);
-    }
     this.addFigureStyle(doc);
     Zotero.debug(`Cite Backlinks: reading mode linked ${count} figure mentions to ${found.captions.size} captions`);
     return found;
@@ -522,9 +533,10 @@ CiteBacklinks = {
     }
     this.widenRange(range, first, last);
     let ancestor = range.commonAncestorContainer;
-    let isInLink = (ancestor.nodeType === 1 ? ancestor : ancestor.parentElement).closest("a");
+    let isInLink = (ancestor.nodeType === 1 ? ancestor : ancestor.parentElement).closest(`a, .${FIGURE_LABEL_CLASS}`);
     let extra = readingText(range.cloneContents()).length - (end - start);
-    if (isInLink || range.cloneContents().querySelector("a") || (!isClipped && extra > MAX_WRAP_EXTRA_CHARS)) {
+    if (isInLink || range.cloneContents().querySelector(`a, .${FIGURE_LABEL_CLASS}`)
+      || (!isClipped && extra > MAX_WRAP_EXTRA_CHARS)) {
       return false;
     }
     element.append(range.extractContents());

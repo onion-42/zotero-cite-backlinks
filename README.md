@@ -18,7 +18,7 @@ p. 9 · [11–13]
 
 ## Status
 
-Version 0.5.0, early. Written against the reader source of Zotero 10.0.8.
+Version 0.5.1, early. Written against the reader source of Zotero 10.0.8.
 The logic is unit-tested; testing inside Zotero on real papers is in progress, so expect rough edges.
 Please open an issue with the paper's DOI if a reference does not respond.
 
@@ -93,6 +93,8 @@ leads to its first figure. A click on the caption label (`Figure 2.`) opens the 
   preview on a mention work as for references. In reading mode the label is coloured as a link.
 - Reading mode: the mention is wrapped in a link without changing its text; bold word starts from
   Easy Read before or after do not matter.
+- Reading mode shows only what Zotero renders there: a caption Zotero marks as page furniture
+  (some preprint layouts) is absent, and mentions of it stay plain text.
 
 On 8 test papers every caption was found and no other line was taken for one (3–106 linked
 mentions per paper).
