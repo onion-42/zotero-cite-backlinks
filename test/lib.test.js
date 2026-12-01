@@ -115,3 +115,7 @@ test("readingRows without an origin keeps document order", () => {
   assert.deepEqual(rows.map(row => row.index), [0, 1]);
   assert.equal(rows.some(row => row.isOrigin), false);
 });
+
+test("contextSnippet leaves a figure mention without brackets", () => {
+  assert.equal(lib.contextSnippet("as shown in", "Fig. 2b", 30), "as shown in Fig. 2b");
+});

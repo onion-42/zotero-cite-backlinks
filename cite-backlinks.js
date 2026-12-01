@@ -1,4 +1,4 @@
-/* global Zotero, CiteBacklinks:writable, CiteBacklinksLib, CiteBacklinksDetector */
+/* global Zotero, CiteBacklinks:writable, CiteBacklinksLib, CiteBacklinksDetector, CiteBacklinksFigures */
 
 const CLICK_TOLERANCE_PX = 4;
 const REFERENCE_HIT_PADDING_PT = 2;
@@ -13,6 +13,11 @@ const SHOW_TEXT = 4; // NodeFilter.SHOW_TEXT
 const SNIPPET_CHARS = 40;
 const FLASH_MS = 1500;
 const ORIGIN_MARK = "↩ came from here · ";
+const FIGURE_LABEL_CLASS = "cb-fig-label";
+const FIGURE_STYLE_ID = "cite-backlinks-style";
+// A link may take in this many characters beyond the mention itself (whole small spans, a bold
+// word start); more means the mention sits in a long span run, and it stays plain text.
+const MAX_WRAP_EXTRA_CHARS = 8;
 
 // The reader runs in a content-privileged frame. Its objects can be read from here, but its
 // functions cannot call ours, so data is copied into plain objects before any callback-based
@@ -53,7 +58,8 @@ function readingText(element) {
   let text = "";
   let walker = element.ownerDocument.createTreeWalker(element, SHOW_TEXT);
   while (walker.nextNode()) {
-    if (!walker.currentNode.parentElement.closest("code")) {
+    // A text node at the top of a cloned fragment has no parent element.
+    if (!walker.currentNode.parentElement?.closest("code")) {
       text += walker.currentNode.nodeValue;
     }
   }
@@ -85,6 +91,36 @@ function textOffset(block, node, offset) {
   range.setStart(block, 0);
   range.setEnd(node, offset);
   return readingText(range.cloneContents()).length;
+}
+
+// Range over characters [start, end) of readingText(block), or null when the text is shorter.
+function rangeAt(block, start, end) {
+  let range = block.ownerDocument.createRange();
+  let count = 0;
+  let isStarted = false;
+  let walker = block.ownerDocument.createTreeWalker(block, SHOW_TEXT);
+  while (walker.nextNode()) {
+    let node = walker.currentNode;
+    if (node.parentElement.closest("code")) {
+      continue;
+    }
+    let length = node.nodeValue.length;
+    if (!isStarted && start < count + length) {
+      range.setStart(node, start - count);
+      isStarted = true;
+    }
+    if (isStarted && end <= count + length) {
+      range.setEnd(node, end - count);
+      return range;
+    }
+    count += length;
+  }
+  return null;
+}
+
+// Leaf text blocks of a reading view in document order.
+function readingBlocks(doc) {
+  return [...doc.querySelectorAll("[data-ref-path]")].filter(el => !el.querySelector("[data-ref-path]"));
 }
 
 CiteBacklinks = {
@@ -133,6 +169,7 @@ CiteBacklinks = {
         view: null, cameFrom: null, detach: null, isAttaching: false, isPending: false,
         linkedViews: new WeakSet(), readingDetach: null, readingUnlisten: new Map(), readingCameFrom: null, // reading view -> unlisten
         readingEntries: new WeakMap(), // reading view -> Map(entry number -> block id), when we linked
+        readingFigures: new WeakMap(), // reading view -> CiteBacklinksFigures.readingFigures result
       };
       this.readers.set(reader, state);
     }
@@ -184,8 +221,8 @@ CiteBacklinks = {
 
   // Zotero misses many reference lists (manuscripts with margin line numbers, several journal
   // layouts) and then links no citation at all. When the fallback detector finds clearly more,
-  // its citations and references replace Zotero's in the reader, so Zotero's own click on a
-  // citation and the "Cited in" list both work.
+  // its citations and references replace Zotero's in the reader. Figure mentions are added in any
+  // case. Zotero's own click on a citation and the "Cited in" list then work for both.
   async applyFallback(reader, view, isStale) {
     // The view is reached through waived wrappers, so pdf.js globals of its frame are visible;
     // arguments passed into the frame must be cloned into it.
@@ -202,12 +239,12 @@ CiteBacklinks = {
       let request = Components.utils.cloneInto({ pageIndex }, pdfWindow);
       pageData.push(toPlain(await pdfDocument.getPageData(request)));
     }
-    if (isStale()) {
-      return;
-    }
-    let result = CiteBacklinksDetector.detectCitations(pageData.map(page => page.chars));
+    let pageChars = pageData.map(page => page.chars);
+    let result = CiteBacklinksDetector.detectCitations(pageChars);
+    let figures = CiteBacklinksFigures.detectFigures(pageChars);
     let zoteroCitations = countCitations(processed.pages);
-    if (isStale() || !CiteBacklinksDetector.shouldReplace(result.citationCount, zoteroCitations)) {
+    let isReplacing = CiteBacklinksDetector.shouldReplace(result.citationCount, zoteroCitations);
+    if (isStale() || (!isReplacing && !figures.citationCount)) {
       return;
     }
     // The reader stores its own copy when its request returns; ours has to land after it.
@@ -220,15 +257,26 @@ CiteBacklinks = {
     if (isStale()) {
       return;
     }
-    let ours = CiteBacklinksDetector.overlaysByPage(result.overlays);
-    let merged = {};
-    for (let key of new Set([...Object.keys(ours), ...Object.keys(processed.pages)])) {
-      let base = processed.pages[key]?.overlays ?? pageData[key]?.overlays ?? [];
-      merged[key] = CiteBacklinksDetector.mergePageOverlays(base, ours[key] || []);
+    let ours = isReplacing ? CiteBacklinksDetector.overlaysByPage(result.overlays) : {};
+    this.injectOverlays(reader, view, this.mergePages(processed, pageData, ours, figures.overlays));
+    if (isReplacing) {
+      Zotero.debug(`Cite Backlinks: fallback detector linked ${result.citationCount} citations `
+        + `to ${result.referenceCount} references (Zotero: ${zoteroCitations})`);
     }
-    this.injectOverlays(reader, view, merged);
-    Zotero.debug(`Cite Backlinks: fallback detector linked ${result.citationCount} citations `
-      + `to ${result.referenceCount} references (Zotero: ${zoteroCitations})`);
+    Zotero.debug(`Cite Backlinks: linked ${figures.citationCount} figure mentions`);
+  },
+
+  // Overlays per page: Zotero's, with citations swapped for ours when ours replace them, plus figures.
+  mergePages(processed, pageData, ours, figureOverlays) {
+    let figures = CiteBacklinksDetector.overlaysByPage(figureOverlays);
+    let keys = new Set([...Object.keys(processed.pages), ...Object.keys(ours), ...Object.keys(figures)]);
+    let merged = {};
+    for (let key of keys) {
+      let base = processed.pages[key]?.overlays ?? pageData[key]?.overlays ?? [];
+      let page = Object.keys(ours).length ? CiteBacklinksDetector.mergePageOverlays(base, ours[key] || []) : base;
+      merged[key] = CiteBacklinksFigures.addFigureOverlays(page, figures[key] || []);
+    }
+    return merged;
   },
 
   // Reading mode is a separate view with its own HTML; every new one loads a new frame, and that
@@ -266,6 +314,8 @@ CiteBacklinks = {
     if (entries) {
       state.readingEntries.set(view, entries);
     }
+    // After the superscripts: their count is compared with Zotero's own links.
+    state.readingFigures.set(view, this.linkReadingFigures(view));
   },
 
   // Reading mode is rebuilt on every switch; closed views must not stay referenced.
@@ -304,7 +354,8 @@ CiteBacklinks = {
       return;
     }
     let entries = state.readingEntries.get(view);
-    let links = entries ? this.linksToEntry(doc, event, entries) : this.linksToBlock(doc, event.target);
+    let links = this.linksToFigure(doc, event, state.readingFigures.get(view))
+      ?? (entries ? this.linksToEntry(doc, event, entries) : this.linksToBlock(doc, event.target));
     if (!links.length) {
       return;
     }
@@ -318,6 +369,21 @@ CiteBacklinks = {
       isOrigin: row.isOrigin,
       pick: () => this.goToReadingCitation(reader, view, links[row.index]),
     })));
+  },
+
+  // Links to a caption or the supplementary heading, when the click is on its label; else null.
+  linksToFigure(doc, event, found) {
+    let block = event.target.closest("[data-ref-path]");
+    let label = found?.byId.get(block?.id);
+    if (!label) {
+      return null;
+    }
+    let caret = doc.caretPositionFromPoint(event.clientX, event.clientY);
+    let offset = caret ? textOffset(block, caret.offsetNode, caret.offset) : -1;
+    if (offset < label.start || offset > label.end) {
+      return null;
+    }
+    return [...doc.querySelectorAll("a.sdt-ref")].filter(a => a.getAttribute("href") === "#" + block.id);
   },
 
   // Our links: every link citing the entry under the click. A link to "3,4" points to entry 3's
@@ -372,7 +438,7 @@ CiteBacklinks = {
   // Returns the entries it linked to, or null when it left the view as it was.
   linkReadingView(view) {
     let doc = Components.utils.unwaiveXrays(view._iframeDocument);
-    let blocks = [...doc.querySelectorAll("[data-ref-path]")].filter(el => !el.querySelector("[data-ref-path]"));
+    let blocks = readingBlocks(doc);
     let texts = blocks.map(el => ({ id: el.id, text: readingText(el) }));
     let found = CiteBacklinksDetector.readingEntries(texts);
     if (!found) {
@@ -401,6 +467,105 @@ CiteBacklinks = {
     Zotero.debug(`Cite Backlinks: reading mode linked ${links.length} superscripts to `
       + `${found.entries.size} references (Zotero: ${existing})`);
     return found.entries;
+  },
+
+  // "Fig. 2b" becomes a link to the caption of Figure 2, like Zotero's own links; the caption label
+  // is coloured as a link and opens the "Cited in" list. Text nodes are split, their text is not
+  // changed, the way bold word starts of easy-read work.
+  linkReadingFigures(view) {
+    let doc = Components.utils.unwaiveXrays(view._iframeDocument);
+    let blocks = readingBlocks(doc);
+    let texts = blocks.map(el => ({ id: el.id, text: readingText(el) }));
+    let found = CiteBacklinksFigures.readingFigures(texts);
+    let count = 0;
+    blocks.forEach((block, k) => {
+      let from = CiteBacklinksFigures.figureCaption(texts[k].text)?.end ?? 0;
+      for (let mention of CiteBacklinksFigures.figureMentions(texts[k].text, from)) {
+        let id = CiteBacklinksFigures.figureTarget(found, mention);
+        if (id && id !== block.id && this.wrapText(block, mention.start, mention.end, this.figureLink(doc, id))) {
+          count++;
+        }
+      }
+    });
+    for (let id of found.captions.values()) {
+      let { start, end } = found.byId.get(id);
+      let label = doc.createElement("span");
+      label.className = FIGURE_LABEL_CLASS;
+      this.wrapText(doc.getElementById(id), start, end, label, true);
+    }
+    this.addFigureStyle(doc);
+    Zotero.debug(`Cite Backlinks: reading mode linked ${count} figure mentions to ${found.captions.size} captions`);
+    return found;
+  },
+
+  figureLink(doc, id) {
+    let link = doc.createElement("a");
+    link.className = "sdt-ref";
+    link.setAttribute("href", "#" + id);
+    return link;
+  },
+
+  // Wraps characters [start, end) of readingText(block) in element, outside other links. The range
+  // is widened to whole children of its spans (a bold word start, a <sup>) and, across sibling
+  // spans, to whole spans, so no element is cut in two and annotation offsets stay as they are.
+  // With isClipped, a range running into the next span is cut at the end of its first span.
+  wrapText(block, start, end, element, isClipped = false) {
+    let range = rangeAt(block, start, end);
+    let first = range?.startContainer.parentElement.closest("[data-text-index]");
+    let last = range?.endContainer.parentElement.closest("[data-text-index]");
+    if (!first || !last || (first !== last && !isClipped && first.parentElement !== last.parentElement)) {
+      return false;
+    }
+    if (first !== last && isClipped) {
+      range.setEnd(first, first.childNodes.length);
+      last = first;
+    }
+    this.widenRange(range, first, last);
+    let ancestor = range.commonAncestorContainer;
+    let isInLink = (ancestor.nodeType === 1 ? ancestor : ancestor.parentElement).closest("a");
+    let extra = readingText(range.cloneContents()).length - (end - start);
+    if (isInLink || range.cloneContents().querySelector("a") || (!isClipped && extra > MAX_WRAP_EXTRA_CHARS)) {
+      return false;
+    }
+    element.append(range.extractContents());
+    range.insertNode(element);
+    return true;
+  },
+
+  // Moves both range ends out of partly covered elements: to whole spans when the range crosses
+  // spans, else to whole children of the span.
+  widenRange(range, first, last) {
+    let outer = node => {
+      let span = node.parentElement.closest("[data-text-index]");
+      let child = node;
+      while (child.parentNode !== span) {
+        child = child.parentNode;
+      }
+      return child;
+    };
+    if (first !== last) {
+      range.setStartBefore(first);
+      range.setEndAfter(last);
+      return;
+    }
+    // A container that is the span itself or a text node directly in it needs no widening.
+    let isInside = node => node !== first && node.parentElement !== first;
+    if (isInside(range.startContainer)) {
+      range.setStartBefore(outer(range.startContainer));
+    }
+    if (isInside(range.endContainer)) {
+      range.setEndAfter(outer(range.endContainer));
+    }
+  },
+
+  addFigureStyle(doc) {
+    if (doc.getElementById(FIGURE_STYLE_ID)) {
+      return;
+    }
+    let style = doc.createElement("style");
+    style.id = FIGURE_STYLE_ID;
+    style.textContent = `.${FIGURE_LABEL_CLASS} { color: var(--link-color); cursor: pointer; }`;
+    doc.head.append(style);
   },
 
   // Numbers a superscript cites, or null for links, exponents and author markers.

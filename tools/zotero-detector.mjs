@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const detector = require("../detector.js");
+const figures = require("../figures.js");
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 // pdf.js only touches these at module load; text extraction never draws.
@@ -73,12 +74,17 @@ async function main() {
     }
     let ours = detector.detectCitations(pages);
     let citations = ours.overlays.filter(o => o.type === "citation");
+    let figureResult = figures.detectFigures(pages);
+    let figureMentions = figureResult.overlays.filter(o => o.type === "citation");
+    let figureTargets = figureResult.overlays.filter(o => o.type === "reference");
     console.log(JSON.stringify({
       file: path.basename(pdfPath),
       zoteroCitations,
       ourReferences: ours.referenceCount,
       ourCitations: citations.length,
       examples: citations.slice(0, 5).map(o => `p${o.position.pageIndex + 1} ${o.word.map(c => c.c).join("")}`),
+      figureMentions: figureMentions.length,
+      figureTargets: figureTargets.map(o => `p${o.position.pageIndex + 1} ${o.references[0].text.slice(0, 40)} (${o.citations.length})`),
     }));
   }
   finally {

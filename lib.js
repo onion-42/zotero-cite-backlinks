@@ -43,7 +43,7 @@ var CiteBacklinksLib = {
       words = "…" + (space >= 0 ? tail.slice(space + 1) : tail);
     }
     let number = citationText.trim();
-    let label = /^[[(]/.test(number) ? number : `[${number}]`;
+    let label = /^[[(\p{L}]/u.test(number) ? number : `[${number}]`;
     return words ? `${words} ${label}` : label;
   },
 
